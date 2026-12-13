@@ -6,9 +6,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-// Terminal wheel reports already include any momentum supplied by macOS.
-// Move one line immediately, then merge bursts at the display cadence. Keep
-// a short easing tail rather than adding a second inertial scroll.
+// Terminal wheel reports already include macOS momentum. Move one line
+// immediately, then coalesce bursts at 60Hz with a short easing tail.
 type scrollMotion struct {
 	generation uint64
 	pending    bool
@@ -44,7 +43,6 @@ func (m *browser) advanceScroll() tea.Cmd {
 		direction = -1
 		distance = -distance
 	}
-	// Drain a third of the burst each frame, slowing to one line at a time.
 	step := (distance + 2) / 3
 	before := m.viewportOffset
 	m.viewportOffset += step * direction
@@ -56,5 +54,5 @@ func (m *browser) advanceScroll() tea.Cmd {
 	s.distance -= step * direction
 	s.pending = true
 	tick := scrollTick(s.generation)
-	return tea.Batch(m.refreshGrid(), tea.Tick(time.Second/60, func(time.Time) tea.Msg { return tick }))
+	return tea.Batch(m.refreshImages(), tea.Tick(time.Second/60, func(time.Time) tea.Msg { return tick }))
 }

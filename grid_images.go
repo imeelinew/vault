@@ -3,21 +3,21 @@ package main
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"image"
 	"image/png"
 	"io"
 	"math"
-	"strings"
+	"strconv"
 	"time"
 
-	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
 )
 
 const (
-	gridCacheSize = 48 // Retain at least the visible page, even for very large windows.
-	gridLoadLimit = 3
+	gridCacheMinSize       = 64
+	gridLockedLoadLimit    = 8
+	gridPlainLoadLimit     = 3
+	maxOffscreenUploadsPer = 2
 )
 
 type placement struct {
@@ -26,23 +26,32 @@ type placement struct {
 	sourceY, sourceH int
 }
 
-func (g gridLayout) position(index, width, height int) placement {
-	x, y := g.origin(index)
-	w, h := g.width-2, g.height-4
-	// The unconstrained dimension is only an estimate for centering and
-	// text-mode previews. Kitty computes it from the PNG in actual pixels.
-	colsPerRow := float64(width) / float64(height) * g.cellAspect
-	fitWidth := float64(w) <= float64(h)*colsPerRow
-	cols, rows := w, h
+// fitPlacement computes a 1-based Kitty cell placement centered inside a
+// 0-based inner box (boxX, boxY, boxW, boxH).
+func fitPlacement(boxX, boxY, boxW, boxH, imgW, imgH int, cellAspect float64) placement {
+	if boxW <= 0 || boxH <= 0 || imgW <= 0 || imgH <= 0 {
+		return placement{}
+	}
+	colsPerRow := float64(imgW) / float64(imgH) * cellAspect
+	fitWidth := float64(boxW) <= float64(boxH)*colsPerRow
+	cols, rows := boxW, boxH
 	if fitWidth {
-		rows = max(1, int(math.Round(float64(w)/colsPerRow)))
+		rows = max(1, int(math.Round(float64(boxW)/colsPerRow)))
 	} else {
-		cols = max(1, int(math.Round(float64(h)*colsPerRow)))
+		cols = max(1, int(math.Round(float64(boxH)*colsPerRow)))
 	}
 	return placement{
-		x: x + 2 + (w-cols)/2, y: y + 2 + (h-rows)/2,
-		w: cols, h: rows, fitWidth: fitWidth,
+		x:        boxX + 1 + (boxW-cols)/2,
+		y:        boxY + 1 + (boxH-rows)/2,
+		w:        cols,
+		h:        rows,
+		fitWidth: fitWidth,
 	}
+}
+
+func (g gridLayout) position(index, width, height int) placement {
+	x, y := g.origin(index)
+	return fitPlacement(x+1, y+1, g.width-2, g.height-4, width, height, g.cellAspect)
 }
 
 type gridImage struct {
@@ -53,6 +62,7 @@ type gridImage struct {
 	pos               placement
 	lastSeen          int
 	blocks            string
+	blocksW, blocksH  int
 }
 
 type gridImages struct {
@@ -63,41 +73,46 @@ type gridImages struct {
 }
 
 func newGridImages(native bool) gridImages {
-	return gridImages{native: native, cache: make(map[string]*gridImage),
-		loading: make(map[string]context.CancelFunc), nextID: previewImageID}
+	return gridImages{
+		native:  native,
+		cache:   make(map[string]*gridImage),
+		loading: make(map[string]context.CancelFunc),
+		nextID:  previewImageID,
+	}
 }
 
 type gridImageMsg struct {
 	path string
 	img  *gridImage
+	meta videoMeta
 }
 
+type warmUploadTick struct{}
+
 func loadGridImage(ctx context.Context, e entry, native bool) gridImageMsg {
-	var data []byte
-	var err error
+	var (
+		data []byte
+		meta videoMeta
+		err  error
+	)
 	img := &gridImage{}
 	if e.locked {
-		data, err = readThumbnailCache(e)
+		data, meta.thumbW, meta.thumbH, err = readEmbeddedThumbnail(e)
 	} else {
-		// Plain videos have no on-disk cache. Keep their frames in memory only.
-		data, err = thumbnail(ctx, e)
+		data, meta, err = probeAndThumbnailFile(ctx, e.path)
 	}
 	if ctx.Err() == context.Canceled {
 		clear(data)
-		return gridImageMsg{e.path, nil}
+		return gridImageMsg{path: e.path}
 	}
 	if err == nil && native {
-		var cfg image.Config
-		cfg, err = png.DecodeConfig(bytes.NewReader(data))
-		if err == nil {
-			img.data, img.width, img.height = data, cfg.Width, cfg.Height
-		}
+		img.data, img.width, img.height = data, meta.thumbW, meta.thumbH
 	} else if err == nil {
-		// Decode off the UI thread and reuse pixels on resize.
 		img.pixels, err = png.Decode(bytes.NewReader(data))
 		clear(data)
 		if err == nil {
-			img.width, img.height = img.pixels.Bounds().Dx(), img.pixels.Bounds().Dy()
+			b := img.pixels.Bounds()
+			img.width, img.height = b.Dx(), b.Dy()
 		}
 	}
 	if err != nil {
@@ -107,22 +122,26 @@ func loadGridImage(ctx context.Context, e entry, native bool) gridImageMsg {
 			img.status = "Run vault lock"
 		}
 	}
-	return gridImageMsg{e.path, img}
+	return gridImageMsg{path: e.path, img: img, meta: meta}
 }
 
 func (s *gridImages) loaded(msg gridImageMsg) {
-	s.loading[msg.path]()
-	delete(s.loading, msg.path)
+	if cancel, ok := s.loading[msg.path]; ok {
+		cancel()
+		delete(s.loading, msg.path)
+	}
 	if msg.img != nil {
 		s.cache[msg.path] = msg.img
 	}
 }
 
-// The first and last rows may only be partly visible. Crop the source PNG
-// in the terminal, keeping the same scale as the full placement. Coordinates
-// for Kitty are one-based, with an exclusive bottom edge here.
+// Crop partially visible first/last grid rows in Kitty source pixel space so
+// line scrolling preserves exact scale without overflowing header/footer chrome.
 func (g gridLayout) clippedPosition(i, shift, width, height int) placement {
 	pos := g.position(i, width, height)
+	if pos.w == 0 {
+		return placement{}
+	}
 	pos.y -= shift
 	top, bottom := gridTop+1, gridTop+1+g.bodyHeight()
 	if pos.y >= bottom || pos.y+pos.h <= top {
@@ -151,38 +170,77 @@ func (g gridLayout) clippedPosition(i, shift, width, height int) placement {
 	return pos
 }
 
-// Load the visible cards first, then warm one adjacent row on either side.
-// Only the visible window and its neighbors are kept in the loading queue.
-func (m *browser) refreshGrid() tea.Cmd {
+// Queue visible thumbnails first, then prefetch one adjacent row on either side.
+// In split-pane Tree mode, load the selected item's preview and its immediate neighbors.
+func (m *browser) refreshImages() tea.Cmd {
 	s := &m.images
 	s.frame++
 	var commands []tea.Cmd
 	wanted := make(map[string]bool)
-	request := func(items []list.Item) {
-		for _, item := range items {
-			e := item.(videoItem).entry
+	lockedLoading := 0
+	plainLoading := 0
+	for path := range s.loading {
+		if idx, ok := m.byPath[path]; ok && m.items[idx].locked {
+			lockedLoading++
+		} else {
+			plainLoading++
+		}
+	}
+
+	request := func(indices []int) {
+		for _, idx := range indices {
+			if idx < 0 || idx >= len(m.items) {
+				continue
+			}
+			e := m.items[idx].entry
 			wanted[e.path] = true
 			if img := s.cache[e.path]; img != nil {
 				img.lastSeen = s.frame
-			} else if s.loading[e.path] == nil && len(s.loading) < gridLoadLimit {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				s.loading[e.path] = cancel
-				native := s.native
-				commands = append(commands, func() tea.Msg { return loadGridImage(ctx, e, native) })
+				continue
 			}
+			if s.loading[e.path] != nil {
+				continue
+			}
+			if e.locked {
+				if lockedLoading >= gridLockedLoadLimit {
+					continue
+				}
+				lockedLoading++
+			} else {
+				if plainLoading >= gridPlainLoadLimit {
+					continue
+				}
+				plainLoading++
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			s.loading[e.path] = cancel
+			native := s.native
+			commands = append(commands, func() tea.Msg { return loadGridImage(ctx, e, native) })
 		}
 	}
-	if g := m.grid; g.active() {
-		items := m.list.VisibleItems()
+
+	if m.inGridMode() {
+		g := m.grid
 		first, _ := m.gridWindow()
-		first = min(first, len(items))
-		window := m.gridItems()
+		first = min(first, len(m.filtered))
+		window := m.gridFilteredSlice()
 		end := first + len(window)
 		request(window)
-		request(items[end:min(end+g.cols, len(items))])
-		request(items[max(0, first-g.cols):first])
+		request(m.filtered[end:min(end+g.cols, len(m.filtered))])
+		request(m.filtered[max(0, first-g.cols):first])
+		s.limit = max(gridCacheMinSize, g.cols*g.rows*3)
+	} else if m.treeInspectorActive() && len(m.filtered) > 0 {
+		sel := m.cursor
+		request([]int{m.filtered[sel]})
+		if sel+1 < len(m.filtered) {
+			request([]int{m.filtered[sel+1]})
+		}
+		if sel-1 >= 0 {
+			request([]int{m.filtered[sel-1]})
+		}
+		s.limit = max(gridCacheMinSize, s.limit)
 	}
-	s.limit = max(gridCacheSize, len(wanted))
+
 	for path, cancel := range s.loading {
 		if !wanted[path] {
 			cancel()
@@ -191,13 +249,14 @@ func (m *browser) refreshGrid() tea.Cmd {
 	return tea.Batch(commands...)
 }
 
-func (m *browser) paintGrid() string {
+func (m *browser) paintImages() string {
 	s := &m.images
 	if len(s.cache) == 0 {
 		return ""
 	}
 	var out bytes.Buffer
-	for len(s.cache) > max(gridCacheSize, s.limit) {
+	limit := max(gridCacheMinSize, s.limit)
+	for len(s.cache) > limit {
 		var oldest string
 		for path, img := range s.cache {
 			if oldest == "" || img.lastSeen < s.cache[oldest].lastSeen {
@@ -210,35 +269,52 @@ func (m *browser) paintGrid() string {
 		}
 		clear(img.data)
 		delete(s.cache, oldest)
+		delete(m.cards, oldest)
 	}
 
 	placements := make(map[*gridImage]placement)
-	if m.grid.active() {
+	if m.inGridMode() {
 		_, shift := m.gridWindow()
-		for i, item := range m.gridItems() {
-			img := s.cache[item.(videoItem).path]
+		for i, idx := range m.gridFilteredSlice() {
+			item := m.items[idx]
+			img := s.cache[item.path]
 			if img == nil || img.status != "" {
 				continue
 			}
 			if s.native {
 				placements[img] = m.grid.clippedPosition(i, shift, img.width, img.height)
 			} else {
-				// Color blocks are sliced together with the card's text.
 				pos := m.grid.position(i, img.width, img.height)
-				if img.pos.w != pos.w || img.pos.h != pos.h {
+				if img.blocksW != pos.w || img.blocksH != pos.h {
 					img.blocks = colorBlocks(img.pixels, pos.w, pos.h)
-					delete(m.cards, item.(videoItem).path)
-					img.pos = pos
+					img.blocksW, img.blocksH = pos.w, pos.h
+					delete(m.cards, item.path)
+				}
+			}
+		}
+	} else if m.treeInspectorActive() && len(m.filtered) > 0 {
+		item := m.items[m.filtered[m.cursor]]
+		if img := s.cache[item.path]; img != nil && img.status == "" {
+			if s.native {
+				placements[img] = m.treePreviewPlacement(img.width, img.height)
+			} else {
+				pos := m.treePreviewPlacement(img.width, img.height)
+				if img.blocksW != pos.w || img.blocksH != pos.h {
+					img.blocks = colorBlocks(img.pixels, pos.w, pos.h)
+					img.blocksW, img.blocksH = pos.w, pos.h
 				}
 			}
 		}
 	}
+
+	// Hide placements that moved or left the viewport (keep decoded pixels in terminal).
 	for _, img := range s.cache {
 		if img.id != 0 && img.pos.w > 0 && placements[img] != img.pos {
 			deletePreview(&out, img.id, false)
 			img.pos = placement{}
 		}
 	}
+	// Display visible placements.
 	for img, pos := range placements {
 		if pos.w == 0 || pos == img.pos {
 			continue
@@ -252,15 +328,20 @@ func (m *browser) paintGrid() string {
 		img.data = nil
 		img.pos = pos
 	}
-	// Don't spend bandwidth on offscreen uploads during a flick.
-	if s.native && m.grid.active() && !m.motion.pending {
+	// Pace offscreen prefetched uploads (at most 2 per frame) to avoid PTY stalls.
+	if s.native && !m.motion.pending && (m.inGridMode() || m.treeInspectorActive()) {
+		uploaded := 0
 		for _, img := range s.cache {
 			if img.id == 0 && img.lastSeen == s.frame && len(img.data) > 0 {
+				if uploaded >= maxOffscreenUploadsPer {
+					break
+				}
 				img.id = s.nextID
 				s.nextID++
 				uploadPreview(&out, img.id, img.data, "")
 				clear(img.data)
 				img.data = nil
+				uploaded++
 			}
 		}
 	}
@@ -268,6 +349,19 @@ func (m *browser) paintGrid() string {
 		return ""
 	}
 	return "\x1b7" + out.String() + "\x1b8"
+}
+
+func (s *gridImages) pendingUploads() int {
+	if !s.native {
+		return 0
+	}
+	n := 0
+	for _, img := range s.cache {
+		if img.id == 0 && img.lastSeen == s.frame && len(img.data) > 0 {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *gridImages) close(w io.Writer) {
@@ -283,21 +377,50 @@ func (s *gridImages) close(w io.Writer) {
 	*s = newGridImages(s.native)
 }
 
-// Two sampled pixels per cell for terminals without the Kitty protocol.
+// Fast half-block renderer for terminals without Kitty graphics support.
 func colorBlocks(src image.Image, width, height int) string {
+	if src == nil || width <= 0 || height <= 0 {
+		return ""
+	}
 	b := src.Bounds()
-	var out strings.Builder
+	dx, dy := b.Dx(), b.Dy()
+	if dx <= 0 || dy <= 0 {
+		return ""
+	}
+	out := make([]byte, 0, height*(width*26+8))
 	for y := range height {
 		if y > 0 {
-			out.WriteByte('\n')
+			out = append(out, '\n')
 		}
+		sy1 := b.Min.Y + (4*y+1)*dy/(4*height)
+		sy2 := b.Min.Y + (4*y+3)*dy/(4*height)
+		var prevFG, prevBG uint32
+		hasPrev := false
 		for x := range width {
-			sx := (2*x + 1) * b.Dx() / (2 * width)
-			r, g, blue, _ := src.At(sx, (4*y+1)*b.Dy()/(4*height)).RGBA()
-			r2, g2, b2, _ := src.At(sx, (4*y+3)*b.Dy()/(4*height)).RGBA()
-			fmt.Fprintf(&out, "\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm▀", r>>8, g>>8, blue>>8, r2>>8, g2>>8, b2>>8)
+			sx := b.Min.X + (2*x+1)*dx/(2*width)
+			r1, g1, b1, _ := src.At(sx, sy1).RGBA()
+			r2, g2, b2, _ := src.At(sx, sy2).RGBA()
+			fg := (r1>>8)<<16 | (g1>>8)<<8 | (b1 >> 8)
+			bg := (r2>>8)<<16 | (g2>>8)<<8 | (b2 >> 8)
+			if !hasPrev || fg != prevFG || bg != prevBG {
+				out = append(out, "\x1b[38;2;"...)
+				out = strconv.AppendUint(out, uint64(r1>>8), 10)
+				out = append(out, ';')
+				out = strconv.AppendUint(out, uint64(g1>>8), 10)
+				out = append(out, ';')
+				out = strconv.AppendUint(out, uint64(b1>>8), 10)
+				out = append(out, ";48;2;"...)
+				out = strconv.AppendUint(out, uint64(r2>>8), 10)
+				out = append(out, ';')
+				out = strconv.AppendUint(out, uint64(g2>>8), 10)
+				out = append(out, ';')
+				out = strconv.AppendUint(out, uint64(b2>>8), 10)
+				out = append(out, 'm')
+				prevFG, prevBG, hasPrev = fg, bg, true
+			}
+			out = append(out, "▀"...)
 		}
-		out.WriteString("\x1b[0m")
+		out = append(out, "\x1b[0m"...)
 	}
-	return out.String()
+	return string(out)
 }

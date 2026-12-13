@@ -1,17 +1,30 @@
 # Vault
 
-Browse video thumbnails in a macOS terminal after authenticating with Touch ID. Play videos in IINA.
+Browse encrypted video thumbnails in a macOS terminal after authenticating with Touch ID. Play videos directly in IINA without plaintext ever touching disk.
 
 ```sh
 vault [directory]         # browse and play
-vault lock [directory]    # encrypt videos and cache previews
-vault unlock [directory]  # restore videos and remove their cached previews
+vault lock [directory]    # encrypt videos and embed previews
+vault unlock [directory]  # restore videos
 ```
 
-The directory defaults to the current directory and includes subdirectories. Build with `go build -o vault .`. Playback requires the IINA CLI. Generating previews requires `ffmpeg` and `ffprobe`.
+The directory defaults to the current directory and includes subdirectories. Build with `go build -o vault .`. Playback requires the IINA CLI (`iina`). Generating previews requires `ffmpeg` and `ffprobe`.
 
-Use the arrow keys to move, the trackpad or wheel to scroll, a click to select, and a double-click or `Enter` to play. Press `/` to search by video or folder, `p` to switch between grid and directory tree, and `q` to quit. The grid fits up to five videos per row. Trackpad scrolling moves the grid in terminal lines, with adjacent previews loaded ahead of time. Ghostty, Kitty and Rex display each preview at its original aspect ratio. Other color terminals use colored text blocks.
+## Controls
 
-`vault lock` caches each video's midpoint frame in a sibling `.vault-thumbnails` directory while encrypting subsequent videos. The terminal shows progress for each task. Run it again to repair missing or damaged previews. Browsing locked videos reads only cached previews. Previews of plain videos stay in memory.
+- `←↑↓→` / `hjkl` — move selection
+- `Enter` or double-click — play in IINA (keeps Vault open and preserves cached terminal previews)
+- Trackpad / wheel — smooth line-level scrolling
+- `/` — multi-term search across video and folder names (`Esc` clears)
+- `p` / `Tab` — toggle between Grid view and compact Tree view (with live right-hand preview inspector on wide terminals)
+- `s` — cycle sort order (Directory Tree, Size, Duration, Recent)
+- `r` — jump to a random video
+- `q` — quit
 
-**Privacy** The video and thumbnail formats use a fixed key built into Vault. Touch ID controls access through the app. The files have no password protection.
+Ghostty, Kitty, and Rex render native aspect-ratio-preserving thumbnails via the Kitty graphics protocol. Other color terminals fall back to true-color half-blocks.
+
+## Format & Privacy
+
+`vault lock` encrypts videos in parallel and embeds each video's encrypted midpoint preview, duration, and resolution directly inside its `.vlt` file — no sidecar cache directories, and moving or renaming `.vlt` files never invalidates previews. Running `vault lock` again repairs any missing previews in place without re-encrypting video payloads.
+
+The `.vlt` format uses a fixed key built into Vault. Touch ID controls access through the app; files do not have a separate password.

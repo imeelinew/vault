@@ -21,7 +21,7 @@ func finishScroll(t *testing.T, m *browser) {
 }
 
 func TestScrollBurstAndReversal(t *testing.T) {
-	m := mouseBrowser(t, 100)
+	m := testBrowser(t, 100)
 	m.preview = true
 	m.resize(160, 40)
 	defer m.images.close(io.Discard)
@@ -48,7 +48,7 @@ func TestScrollBurstAndReversal(t *testing.T) {
 	}
 	m.Update(tick)
 	finishScroll(t, m)
-	if m.viewportOffset != before-1 || m.list.Index() != 0 {
+	if m.viewportOffset != before-1 || m.cursor != 0 {
 		t.Fatal("old motion leaked into reversed scroll")
 	}
 	for range 12 {
@@ -63,7 +63,7 @@ func TestScrollBurstAndReversal(t *testing.T) {
 }
 
 func TestPartialGridRows(t *testing.T) {
-	m := mouseBrowser(t, 32)
+	m := testBrowser(t, 32)
 	m.preview = true
 	m.resize(160, 40)
 	g := m.grid
@@ -77,7 +77,7 @@ func TestPartialGridRows(t *testing.T) {
 			row := y - gridTop + offset
 			idx, ok := m.itemAt(6, y)
 			if row%g.strideY() == g.height {
-				if ok || strings.TrimSpace(frame[y]) != "" {
+				if ok || strings.TrimSpace(ansi.Cut(frame[y], 0, m.contentWidth())) != "" {
 					t.Fatalf("gap became clickable at %d:%d", offset, y)
 				}
 				continue
@@ -93,8 +93,8 @@ func TestPartialGridRows(t *testing.T) {
 }
 
 func TestNativeScrollCropping(t *testing.T) {
-	g := layoutGrid(240, 65)
-	for _, size := range [][2]int{{480, 270}, {270, 480}, {480, 150}} {
+	g := layoutGrid(234, 60)
+	for _, size := range [][2]int{{400, 225}, {225, 400}, {400, 150}} {
 		for _, row := range []int{0, g.rows} {
 			cropped := false
 			for shift := 0; shift <= g.strideY(); shift++ {
@@ -124,24 +124,68 @@ func TestNativeScrollCropping(t *testing.T) {
 	}
 }
 
+func TestTreeViewportScrollAndBounds(t *testing.T) {
+	m := testBrowser(t, 60)
+	m.preview = false
+	m.resize(120, 24)
+	for range 10 {
+		m.Update(tea.MouseWheelMsg{X: 4, Y: gridTop + 1, Button: tea.MouseWheelDown})
+		finishScroll(t, m)
+	}
+	if m.viewportOffset != 10 || m.cursor != 0 {
+		t.Fatalf("offset=%d cursor=%d", m.viewportOffset, m.cursor)
+	}
+	for range 200 {
+		m.Update(tea.MouseWheelMsg{X: 4, Y: gridTop + 1, Button: tea.MouseWheelDown})
+	}
+	finishScroll(t, m)
+	if m.viewportOffset != 60-m.bodyHeight() {
+		t.Fatalf("scroll exceeded end: %d vs %d", m.viewportOffset, 60-m.bodyHeight())
+	}
+	for range 200 {
+		m.Update(tea.MouseWheelMsg{X: 4, Y: gridTop + 1, Button: tea.MouseWheelUp})
+	}
+	finishScroll(t, m)
+	if m.viewportOffset != 0 {
+		t.Fatalf("scroll exceeded start: %d", m.viewportOffset)
+	}
+}
+
 func BenchmarkGridScroll(b *testing.B) {
 	var items []entry
-	for i := range 100 {
+	for i := range 200 {
 		name := fmt.Sprintf("video-%03d.mp4", i)
-		items = append(items, entry{path: "/videos/" + name, name: name})
+		items = append(items, entry{path: "/videos/" + name, name: name, size: 100 << 20, durationMs: 120_000, locked: true})
 	}
 	m := newBrowser("/videos", items)
 	m.preview = true
 	m.images = newGridImages(true)
 	m.resize(260, 70)
-	for _, e := range items[:40] {
-		m.images.cache[e.path] = &gridImage{width: 480, height: 270, id: m.images.nextID}
+	for _, e := range items[:60] {
+		m.images.cache[e.path] = &gridImage{width: 400, height: 225, id: m.images.nextID}
 		m.images.nextID++
 	}
 	b.ReportAllocs()
 	for b.Loop() {
 		m.viewportOffset = (m.viewportOffset + 1) % m.grid.strideY()
-		m.refreshGrid()
+		m.refreshImages()
+		_ = m.View()
+	}
+}
+
+func BenchmarkTreeScroll(b *testing.B) {
+	var items []entry
+	for i := range 500 {
+		dir := fmt.Sprintf("/videos/folder-%02d", i%20)
+		name := fmt.Sprintf("video-%04d.mp4", i)
+		items = append(items, entry{path: dir + "/" + name, name: name, size: 100 << 20, durationMs: 120_000, locked: true})
+	}
+	m := newBrowser("/videos", items)
+	m.preview = false
+	m.resize(140, 40)
+	b.ReportAllocs()
+	for b.Loop() {
+		m.viewportOffset = (m.viewportOffset + 1) % 200
 		_ = m.View()
 	}
 }

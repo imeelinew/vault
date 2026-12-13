@@ -17,8 +17,19 @@ import (
 	"time"
 )
 
-const previewImageID = 762451
-const maxPreviewBytes = 2 << 20
+const (
+	previewImageID  = 762451
+	maxPreviewBytes = 2 << 20
+	maxThumbDim     = 400
+)
+
+type videoMeta struct {
+	durationMs uint32
+	videoW     int
+	videoH     int
+	thumbW     int
+	thumbH     int
+}
 
 type boundedImage struct{ buffer bytes.Buffer }
 
@@ -31,76 +42,116 @@ func (b *boundedImage) Write(p []byte) (int, error) {
 	return b.buffer.Write(p)
 }
 
-func thumbnail(ctx context.Context, e entry) ([]byte, error) {
-	ffmpeg, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return nil, errors.New("ffmpeg required")
+func probeAndThumbnailEntry(ctx context.Context, e entry) ([]byte, videoMeta, error) {
+	if !e.locked {
+		return probeAndThumbnailFile(ctx, e.path)
 	}
 	url, closeStream, err := streamVideo(e)
 	if err != nil {
-		return nil, err
+		return nil, videoMeta{}, err
 	}
 	defer closeStream()
-	midpoint, err := videoMidpoint(ctx, url)
+	return probeAndThumbnailSource(ctx, url, true)
+}
+
+func probeAndThumbnailFile(ctx context.Context, path string) ([]byte, videoMeta, error) {
+	return probeAndThumbnailSource(ctx, path, false)
+}
+
+func probeAndThumbnailSource(ctx context.Context, input string, isHTTP bool) ([]byte, videoMeta, error) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {
-		return nil, err
+		return nil, videoMeta{}, errors.New("ffmpeg required")
 	}
-	// Extract a frame through the short-lived loopback stream.
-	cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-		"-threads", "1", "-protocol_whitelist", "http,tcp", "-rw_timeout", "5000000", "-ss", strconv.FormatFloat(midpoint, 'f', 6, 64), "-i", url,
+	meta, _ := probeVideo(ctx, input, isHTTP)
+	midpoint := float64(meta.durationMs) / 2000.0
+
+	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
+	if isHTTP {
+		args = append(args, "-protocol_whitelist", "http,tcp", "-rw_timeout", "5000000")
+	}
+	if midpoint > 0 {
+		args = append(args, "-ss", strconv.FormatFloat(midpoint, 'f', 3, 64))
+	}
+	scaleFilter := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease:reset_sar=1", maxThumbDim, maxThumbDim)
+	args = append(args,
+		"-i", input,
 		"-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1",
-		"-vf", "scale=480:960:force_original_aspect_ratio=decrease:reset_sar=1", "-threads", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1")
+		"-vf", scaleFilter,
+		"-f", "image2pipe", "-c:v", "png", "pipe:1",
+	)
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
 	var output boundedImage
 	cmd.Stdout = &output
 	cmd.WaitDelay = time.Second
 	if err = cmd.Run(); err != nil {
 		clear(output.Bytes())
-		return nil, err
+		return nil, meta, err
 	}
-	if _, err = png.DecodeConfig(bytes.NewReader(output.Bytes())); err != nil {
+	cfg, err := png.DecodeConfig(bytes.NewReader(output.Bytes()))
+	if err != nil {
 		clear(output.Bytes())
-		return nil, err
+		return nil, meta, err
 	}
-	return output.Bytes(), nil
+	meta.thumbW, meta.thumbH = cfg.Width, cfg.Height
+	return output.Bytes(), meta, nil
 }
 
-func videoMidpoint(ctx context.Context, url string) (float64, error) {
+func probeVideo(ctx context.Context, input string, isHTTP bool) (videoMeta, error) {
 	ffprobe, err := exec.LookPath("ffprobe")
 	if err != nil {
-		return 0, errors.New("ffprobe required")
+		return videoMeta{}, errors.New("ffprobe required")
 	}
-	cmd := exec.CommandContext(ctx, ffprobe, "-v", "error", "-protocol_whitelist", "http,tcp", "-rw_timeout", "5000000",
-		"-select_streams", "v:0", "-show_entries", "format=duration:stream=duration", "-of", "json", url)
+	args := []string{"-v", "error"}
+	if isHTTP {
+		args = append(args, "-protocol_whitelist", "http,tcp", "-rw_timeout", "5000000")
+	}
+	args = append(args,
+		"-select_streams", "v:0",
+		"-show_entries", "format=duration:stream=duration,width,height",
+		"-of", "json", input,
+	)
+	cmd := exec.CommandContext(ctx, ffprobe, args...)
 	var output boundedImage
 	cmd.Stdout = &output
 	cmd.WaitDelay = time.Second
 	defer func() { clear(output.Bytes()) }()
 	if err := cmd.Run(); err != nil {
-		return 0, err
+		return videoMeta{}, err
 	}
 	var probe struct {
 		Streams []struct {
 			Duration string `json:"duration"`
+			Width    int    `json:"width"`
+			Height   int    `json:"height"`
 		} `json:"streams"`
 		Format struct {
 			Duration string `json:"duration"`
 		} `json:"format"`
 	}
 	if err := json.Unmarshal(output.Bytes(), &probe); err != nil {
-		return 0, err
+		return videoMeta{}, err
 	}
-	durations := []string{}
+	var meta videoMeta
+	var durations []string
 	if len(probe.Streams) > 0 {
+		meta.videoW = probe.Streams[0].Width
+		meta.videoH = probe.Streams[0].Height
 		durations = append(durations, probe.Streams[0].Duration)
 	}
 	durations = append(durations, probe.Format.Duration)
 	for _, value := range durations {
-		duration, err := strconv.ParseFloat(value, 64)
-		if err == nil && duration > 0 && !math.IsNaN(duration) && !math.IsInf(duration, 0) {
-			return duration / 2, nil
+		d, err := strconv.ParseFloat(value, 64)
+		if err == nil && d > 0 && !math.IsNaN(d) && !math.IsInf(d, 0) {
+			ms := d * 1000
+			if ms > math.MaxUint32 {
+				ms = math.MaxUint32
+			}
+			meta.durationMs = uint32(math.Round(ms))
+			return meta, nil
 		}
 	}
-	return 0, errors.New("video duration unavailable")
+	return meta, errors.New("video duration unavailable")
 }
 
 func graphicsSupported() bool {
@@ -114,8 +165,8 @@ func graphicsSupported() bool {
 	return strings.Contains(os.Getenv("TERM"), "ghostty") || os.Getenv("TERM") == "xterm-rex" || os.Getenv("KITTY_WINDOW_ID") != ""
 }
 
-// Lowercase i hides placements but retains the terminal's decoded pixels.
-// Uppercase I releases them as well, on eviction or exit.
+// Lowercase i hides placements while retaining decoded pixels in the terminal.
+// Uppercase I releases decoded pixels as well (on eviction or exit).
 func deletePreview(w io.Writer, id int, release bool) {
 	mode := "i"
 	if release {
@@ -126,7 +177,7 @@ func deletePreview(w io.Writer, id int, release bool) {
 
 func renderPreview(w io.Writer, id int, data []byte, pos placement) {
 	fmt.Fprintf(w, "\x1b[%d;%dH", pos.y, pos.x)
-	// Specifying both c and r stretches the image to whole cell boundaries.
+	// Specifying only the constraining axis preserves exact pixel aspect ratio.
 	dimension := fmt.Sprintf("r=%d", pos.h)
 	if pos.fitWidth {
 		dimension = fmt.Sprintf("c=%d", pos.w)
@@ -141,8 +192,8 @@ func renderPreview(w io.Writer, id int, data []byte, pos placement) {
 	uploadPreview(w, id, data, dimension)
 }
 
-// With no placement, transmit only. The first visible frame can then use
-// the same lightweight placement command as all subsequent frames.
+// With empty dimension, transmit image data only so subsequent display frames
+// can emit lightweight placement commands.
 func uploadPreview(w io.Writer, id int, data []byte, dimension string) {
 	var encoded [4096]byte
 	first := true

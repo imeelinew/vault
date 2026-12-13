@@ -35,7 +35,7 @@ func (w *previewOutput) take() string {
 // Exercise Bubble Tea's actual terminal renderer: checking only model state
 // misses hardware-scroll commands that move an independently painted image.
 func TestGridScrollReusesTerminalImages(t *testing.T) {
-	m := mouseBrowser(t, 40)
+	m := testBrowser(t, 40)
 	m.preview = true
 	m.resize(160, 40)
 	m.images = newGridImages(true)
@@ -43,8 +43,8 @@ func TestGridScrollReusesTerminalImages(t *testing.T) {
 	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 16, 16))); err != nil {
 		t.Fatal(err)
 	}
-	for _, item := range m.list.Items() {
-		m.images.cache[item.(videoItem).path] = &gridImage{
+	for _, item := range m.items {
+		m.images.cache[item.path] = &gridImage{
 			width: 16, height: 16, data: bytes.Clone(data.Bytes()),
 		}
 	}
@@ -75,10 +75,14 @@ func TestGridScrollReusesTerminalImages(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		initial += output.take()
 	}
-	time.Sleep(50 * time.Millisecond)
-	initial += output.take()
-	if got := strings.Count(initial, "\x1b_Ga=t,"); got != 4 {
-		t.Fatalf("expected one prefetched row, got %d cached images", got)
+	// Wait for paced offscreen pre-upload ticks to complete (4 prefetched images @ 2/frame).
+	deadline = time.Now().Add(500 * time.Millisecond)
+	for strings.Count(initial, "\x1b_Ga=t,") < m.grid.cols && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+		initial += output.take()
+	}
+	if got := strings.Count(initial, "\x1b_Ga=t,"); got != m.grid.cols {
+		t.Fatalf("expected one prefetched row (%d), got %d cached images", m.grid.cols, got)
 	}
 	p.Send(tea.KeyPressMsg{Code: tea.KeyRight})
 	time.Sleep(100 * time.Millisecond)
@@ -89,7 +93,7 @@ func TestGridScrollReusesTerminalImages(t *testing.T) {
 	var frames string
 	for _, button := range []tea.MouseButton{tea.MouseWheelDown, tea.MouseWheelUp} {
 		for range stride {
-			p.Send(tea.MouseWheelMsg{X: 5, Y: 15, Button: button})
+			p.Send(tea.MouseWheelMsg{X: 5, Y: gridTop + 5, Button: button})
 		}
 		time.Sleep(240 * time.Millisecond)
 		frames += output.take()
