@@ -30,11 +30,10 @@ func (m *browser) viewportCapacity() int { return max(1, m.list.Paginator.PerPag
 func (m *browser) clampViewport(follow bool) {
 	if g := m.grid; g.active() {
 		if follow {
-			row := m.list.Index() / g.cols
-			m.viewportOffset = min(row, max(m.viewportOffset, row-g.rows+1))
+			top := m.list.Index() / g.cols * g.strideY()
+			m.viewportOffset = min(top, max(m.viewportOffset, top+g.height-g.bodyHeight()))
 		}
-		totalRows := (len(m.list.VisibleItems()) + g.cols - 1) / g.cols
-		m.viewportOffset = max(0, min(m.viewportOffset, totalRows-g.rows))
+		m.viewportOffset = min(max(0, m.viewportOffset), g.maxOffset(len(m.list.VisibleItems())))
 		return
 	}
 	rows := m.treeLines()
@@ -151,18 +150,17 @@ func (m *browser) itemAt(x, y int) (int, bool) {
 	if !m.inLibrary(x, y) {
 		return 0, false
 	}
-	row := y - m.libraryTop()
+	row := y - m.libraryTop() + m.viewportOffset
 	if g := m.grid; g.active() {
 		left, _ := g.origin(0)
 		x -= left
 		if x%g.strideX() >= g.width || row%g.strideY() >= g.height {
 			return 0, false
 		}
-		index := (m.viewportOffset+row/g.strideY())*g.cols + x/g.strideX()
+		index := row/g.strideY()*g.cols + x/g.strideX()
 		return index, index < len(m.list.VisibleItems())
 	}
 	rows := m.treeLines()
-	row += m.viewportOffset
 	if row >= len(rows) {
 		return 0, false
 	}

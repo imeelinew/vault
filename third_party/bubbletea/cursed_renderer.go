@@ -21,6 +21,7 @@ type cursedRenderer struct {
 	scr           *uv.TerminalRenderer
 	cellbuf       uv.ScreenBuffer
 	lastView      *View
+	frameOutput   strings.Builder
 	env           []string
 	term          string // the terminal type $TERM
 	width, height int
@@ -323,7 +324,7 @@ func (s *cursedRenderer) flush(closing bool) error {
 		_, _ = s.scr.WriteString(ansi.SetTabEvery8Columns)
 	}
 
-	if !s.starting && !closing && !s.pendingErase && s.lastView != nil && viewEquals(s.lastView, &view) && frameArea == s.cellbuf.Bounds() {
+	if s.frameOutput.Len() == 0 && !s.starting && !closing && !s.pendingErase && s.lastView != nil && viewEquals(s.lastView, &view) && frameArea == s.cellbuf.Bounds() {
 		// No changes, nothing to do.
 		return nil
 	}
@@ -546,6 +547,12 @@ func (s *cursedRenderer) flush(closing bool) error {
 		return fmt.Errorf("bubbletea: error flushing screen writer: %w", err)
 	}
 
+	// Commit image placements alongside the text, inside synchronized output.
+	if s.frameOutput.Len() > 0 {
+		s.buf.WriteString(s.frameOutput.String())
+		s.frameOutput.Reset()
+	}
+
 	// Check if we have any render updates to flush.
 	hasUpdates := s.buf.Len() > 0
 
@@ -644,6 +651,10 @@ func (s *cursedRenderer) render(v View) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Text frames can be coalesced, but a later placement can reference
+	// an image transmitted by an earlier frame in the same flush.
+	s.frameOutput.WriteString(v.FrameOutput)
+	v.FrameOutput = ""
 	s.view = v
 }
 

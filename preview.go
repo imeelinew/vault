@@ -131,10 +131,19 @@ func renderPreview(w io.Writer, id int, data []byte, pos placement) {
 	if pos.fitWidth {
 		dimension = fmt.Sprintf("c=%d", pos.w)
 	}
+	if pos.sourceH > 0 {
+		dimension += fmt.Sprintf(",y=%d,h=%d", pos.sourceY, pos.sourceH)
+	}
 	if len(data) == 0 {
 		fmt.Fprintf(w, "\x1b_Ga=p,i=%d,%s,C=1,z=-1,q=2\x1b\\", id, dimension)
 		return
 	}
+	uploadPreview(w, id, data, dimension)
+}
+
+// With no placement, transmit only. The first visible frame can then use
+// the same lightweight placement command as all subsequent frames.
+func uploadPreview(w io.Writer, id int, data []byte, dimension string) {
 	var encoded [4096]byte
 	first := true
 	for len(data) > 0 {
@@ -147,7 +156,11 @@ func renderPreview(w io.Writer, id int, data []byte, pos placement) {
 			more = 1
 		}
 		if first {
-			fmt.Fprintf(w, "\x1b_Ga=T,t=d,f=100,i=%d,%s,C=1,z=-1,q=2,m=%d;", id, dimension, more)
+			if dimension == "" {
+				fmt.Fprintf(w, "\x1b_Ga=t,t=d,f=100,i=%d,q=2,m=%d;", id, more)
+			} else {
+				fmt.Fprintf(w, "\x1b_Ga=T,t=d,f=100,i=%d,%s,C=1,z=-1,q=2,m=%d;", id, dimension, more)
+			}
 			first = false
 		} else {
 			fmt.Fprintf(w, "\x1b_Gq=2,m=%d;", more)

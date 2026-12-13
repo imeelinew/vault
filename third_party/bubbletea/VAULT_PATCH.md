@@ -13,7 +13,12 @@ diffing stays enabled. Scrolling repositions cached images and only transmits
 new thumbnails.
 Setting the flag on each frame also covers renderer resets and preview toggles.
 
-When upgrading, retain these two additions or replace them with the equivalent
+Vault also adds `View.FrameOutput`. Each render queues one-shot graphics
+commands and flushes them with the text, inside synchronized output when
+supported. When several views arrive before a flush, all image commands
+stay in order so that later placements can refer to earlier uploads.
+
+When upgrading, retain these changes or replace them with the equivalent
 upstream API if one becomes available. `TestGridScrollReusesTerminalImages`
 checks the actual rendered terminal output and guards against scroll commands
 and redundant thumbnail retransmission while scrolling the library.

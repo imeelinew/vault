@@ -56,15 +56,19 @@ func TestGridNavigation(t *testing.T) {
 		t.Fatal("arrow keys should move by cell and row")
 	}
 	key(tea.KeyDown)
-	if m.list.Index() != 7 || m.viewportOffset != 1 {
+	if m.list.Index() != 7 || m.viewportOffset <= 0 || m.viewportOffset >= m.grid.strideY() {
+		t.Fatal("selection should update immediately while the viewport follows")
+	}
+	finishScroll(t, m)
+	if m.list.Index() != 7 || m.viewportOffset != m.grid.strideY() {
 		t.Fatal("did not follow selection")
 	}
 	m.Update(tea.MouseWheelMsg{X: 5, Y: gridTop + 1, Button: tea.MouseWheelDown})
-	if m.viewportOffset != 2 || m.list.Index() != 7 {
-		t.Fatal("wheel should scroll a row independently")
+	if m.viewportOffset != m.grid.strideY()+1 || m.list.Index() != 7 {
+		t.Fatal("wheel should scroll one terminal line independently")
 	}
 	key(tea.KeyEnd)
-	if m.list.Index() != 12 || m.viewportOffset != 3 {
+	if m.list.Index() != 12 || m.viewportOffset != 3*m.grid.strideY() {
 		t.Fatal("end should expose the final row")
 	}
 	if _, ok := m.itemAt(50, gridTop+m.grid.strideY()+1); ok {
@@ -75,7 +79,7 @@ func TestGridNavigation(t *testing.T) {
 		t.Fatal("tree toggle lost selection")
 	}
 	key('p')
-	if !m.grid.active() || m.list.Index() != 12 || m.viewportOffset != 3 {
+	if !m.grid.active() || m.list.Index() != 12 || m.viewportOffset != 3*m.grid.strideY() {
 		t.Fatal("grid toggle lost selection")
 	}
 	m.list.SetFilterText("01")

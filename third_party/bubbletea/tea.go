@@ -179,6 +179,10 @@ type View struct {
 	// Ordinary cell diffing remains enabled.
 	DisableScrollOptimization bool
 
+	// FrameOutput contains one-shot terminal graphics commands for this
+	// frame. They must preserve the cursor and terminal attributes.
+	FrameOutput string
+
 	// ReportFocus enables reporting when the terminal gains and loses focus.
 	// When this is enabled [FocusMsg] and [BlurMsg] messages will be sent to
 	// your Update method.

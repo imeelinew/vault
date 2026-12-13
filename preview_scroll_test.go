@@ -49,6 +49,7 @@ func TestGridScrollReusesTerminalImages(t *testing.T) {
 		}
 	}
 	capacity := m.grid.rows * m.grid.cols
+	stride := m.grid.strideY()
 	output := &previewOutput{}
 	p := tea.NewProgram(m, tea.WithInput(nil), tea.WithOutput(output), tea.WithWindowSize(160, 40), tea.WithoutSignalHandler())
 	done := make(chan error, 1)
@@ -75,7 +76,10 @@ func TestGridScrollReusesTerminalImages(t *testing.T) {
 		initial += output.take()
 	}
 	time.Sleep(50 * time.Millisecond)
-	output.take()
+	initial += output.take()
+	if got := strings.Count(initial, "\x1b_Ga=t,"); got != 4 {
+		t.Fatalf("expected one prefetched row, got %d cached images", got)
+	}
 	p.Send(tea.KeyPressMsg{Code: tea.KeyRight})
 	time.Sleep(100 * time.Millisecond)
 	if strings.Contains(output.take(), "\x1b_G") {
@@ -84,8 +88,10 @@ func TestGridScrollReusesTerminalImages(t *testing.T) {
 	scroll := regexp.MustCompile("\x1b\\[[0-9;]*[LMSTr]|\x1b[MDE]")
 	var frames string
 	for _, button := range []tea.MouseButton{tea.MouseWheelDown, tea.MouseWheelUp} {
-		p.Send(tea.MouseWheelMsg{X: 5, Y: 15, Button: button})
-		time.Sleep(160 * time.Millisecond)
+		for range stride {
+			p.Send(tea.MouseWheelMsg{X: 5, Y: 15, Button: button})
+		}
+		time.Sleep(240 * time.Millisecond)
 		frames += output.take()
 	}
 	if frames == "" {
@@ -94,8 +100,11 @@ func TestGridScrollReusesTerminalImages(t *testing.T) {
 	if command := scroll.FindString(frames); command != "" {
 		t.Errorf("scrolling the list emitted terminal scroll command %q", command)
 	}
-	if got := strings.Count(frames, "\x1b_Ga=T"); got != 4 {
-		t.Errorf("expected four new images for the entering row, got %d", got)
+	if got := strings.Count(frames, "\x1b_Ga=T"); got != 0 {
+		t.Errorf("expected the entering row to reuse preloaded images, got %d uploads", got)
+	}
+	if !strings.Contains(frames, ",y=") {
+		t.Error("missing partial image placements")
 	}
 	if !strings.Contains(frames, "\x1b_Ga=p") {
 		t.Error("images already in the terminal were not reused")

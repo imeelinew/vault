@@ -25,11 +25,12 @@ func mouseBrowser(t *testing.T, count int) *browser {
 func TestViewportScrollKeepsSelectionAndPreview(t *testing.T) {
 	m := mouseBrowser(t, 40)
 	selected := m.list.SelectedItem()
-	for range 4 {
-		_, cmd := m.Update(tea.MouseWheelMsg{X: 4, Y: m.libraryTop(), Button: tea.MouseWheelDown})
-		if cmd != nil {
-			t.Fatal("scroll scheduled preview work")
+	for range 8 {
+		m.Update(tea.MouseWheelMsg{X: 4, Y: m.libraryTop(), Button: tea.MouseWheelDown})
+		if len(m.images.loading) > 0 {
+			t.Fatal("tree scroll scheduled preview work")
 		}
+		finishScroll(t, m)
 		for range 3 {
 			_ = m.View()
 		}
@@ -70,15 +71,17 @@ func TestMouseHitRegionsAndBounds(t *testing.T) {
 			t.Fatalf("non-item hit at %v", pos)
 		}
 	}
-	for range 100 {
+	for range 200 {
 		m.Update(tea.MouseWheelMsg{X: 4, Y: top, Button: tea.MouseWheelDown})
 	}
+	finishScroll(t, m)
 	if m.viewportOffset != 40*4-m.viewportRows() {
 		t.Fatal("scroll exceeded last page")
 	}
-	for range 100 {
+	for range 200 {
 		m.Update(tea.MouseWheelMsg{X: 4, Y: top, Button: tea.MouseWheelUp})
 	}
+	finishScroll(t, m)
 	if m.viewportOffset != 0 {
 		t.Fatal("scroll exceeded first page")
 	}

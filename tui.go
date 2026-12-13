@@ -64,7 +64,11 @@ type browser struct {
 	images             gridImages
 	chosen             *entry
 	delegate           list.DefaultDelegate
-	viewportOffset     int
+	viewportOffset     int // terminal lines in both views
+	motion             scrollMotion
+	cards              map[string]cardLines
+	lastFrame          tea.View
+	reuseFrame         bool
 	lastClick          time.Time
 	lastClickIndex     int
 	accent             color.Color
@@ -114,6 +118,7 @@ func newBrowser(root string, items []entry) *browser {
 }
 
 func (m *browser) applyTheme(dark bool) {
+	m.cards = nil
 	pick := lipgloss.LightDark(dark)
 	m.accent = pick(lipgloss.Color("#2563EB"), lipgloss.Color("#60A5FA"))
 	m.text = lipgloss.NewStyle().Foreground(pick(lipgloss.Color("#1F2937"), lipgloss.Color("#DDDDDD")))
@@ -159,6 +164,7 @@ func (m *browser) applyTheme(dark bool) {
 }
 
 func (m *browser) resize(width, height int) {
+	m.motion.stop()
 	m.width, m.height = width, height
 	previous := m.grid
 	m.grid = gridLayout{}
@@ -170,6 +176,7 @@ func (m *browser) resize(width, height int) {
 	}
 	m.list.SetSize(max(8, width-4), max(6, height-4))
 	if previous != m.grid {
+		m.cards = nil
 		m.viewportOffset = 0
 		m.lastClick = time.Time{}
 	}
@@ -181,18 +188,25 @@ func (m *browser) Init() tea.Cmd {
 }
 
 func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	m.reuseFrame = false
 	switch msg := msg.(type) {
 	case gridImageMsg:
 		m.images.loaded(msg)
 		return m, m.refreshGrid()
-	case gridPaintMsg:
-		return m, m.paintGrid()
-	case tea.RawMsg:
-		if msg.Msg == ansi.WindowOp(16) {
+	case scrollTick:
+		if uint64(msg) != m.motion.generation || !m.motion.pending {
+			m.reuseFrame = true
 			return m, nil
 		}
-		m.images.painting = false
-		return m, m.refreshGrid()
+		m.motion.pending = false
+		if m.motion.distance == 0 {
+			// One final frame can warm the terminal cache after scrolling.
+			return m, nil
+		}
+		return m, m.advanceScroll()
+	case tea.RawMsg:
+		m.reuseFrame = true
+		return m, nil
 	}
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
@@ -217,6 +231,7 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case tea.KeyPressMsg:
+		m.motion.stop()
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
@@ -236,7 +251,16 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.grid.active() && !m.list.SettingFilter() && m.moveGrid(msg.String()) {
 			m.lastClick = time.Time{}
+			before := m.viewportOffset
 			m.clampViewport(true)
+			// Keep selection immediate. Ease a short reveal, but jump directly
+			// when navigating to a distant page or an off-screen selection.
+			distance := m.viewportOffset - before
+			if distance != 0 && distance >= -m.grid.strideY() && distance <= m.grid.strideY() {
+				m.viewportOffset = before
+				m.motion.distance = distance
+				return m, m.advanceScroll()
+			}
 			return m, m.refreshGrid()
 		}
 		keys := m.list.KeyMap
@@ -250,19 +274,16 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.inLibrary(msg.X, msg.Y) {
 			return m, nil
 		}
-		step := 2
-		if m.grid.active() {
-			step = 1
-		}
+		m.lastClick = time.Time{}
 		switch msg.Button {
 		case tea.MouseWheelUp:
-			m.viewportOffset -= step
+			return m, m.wheel(-1)
 		case tea.MouseWheelDown:
-			m.viewportOffset += step
+			return m, m.wheel(1)
 		}
-		m.lastClick = time.Time{}
-		m.clampViewport(false)
+		return m, nil
 	case tea.MouseClickMsg:
+		m.motion.stop()
 		index, ok := m.itemAt(msg.X, msg.Y)
 		if msg.Button != tea.MouseLeft || !ok || m.list.SettingFilter() {
 			m.lastClick = time.Time{}
@@ -278,6 +299,7 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 	case list.FilterMatchesMsg:
+		m.motion.stop()
 		m.list, cmd = m.list.Update(msg)
 		m.viewportOffset = 0
 		m.lastClick = time.Time{}
@@ -289,18 +311,26 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *browser) View() tea.View {
+	if m.reuseFrame && m.lastFrame.Content != "" {
+		return m.lastFrame
+	}
+	graphics := m.paintGrid()
 	var content string
 	if m.grid.active() {
-		content = m.gridView()
+		// Card lines already carry their styles. Avoid parsing and styling
+		// the entire ANSI grid again just to add the outer margins.
+		content = "\n  " + strings.ReplaceAll(m.gridView(), "\n", "\n  ") + "\n"
 	} else {
 		header := lipgloss.NewStyle().Foreground(m.accent).Bold(true).Render("VAULT") + "  " + m.muted.Render(ansi.Truncate(displayText(m.root), max(1, m.width-13), "…"))
 		body := lipgloss.NewStyle().Width(m.list.Width()).Render(m.libraryView())
-		content = header + "\n\n" + body
+		content = m.text.Margin(1, 2).Render(header + "\n\n" + body)
 	}
-	v := tea.NewView(m.text.Margin(1, 2).Render(content))
+	v := tea.NewView(content)
 	v.AltScreen = true
 	v.DisableScrollOptimization = m.grid.active() && m.images.native
 	v.MouseMode = tea.MouseModeCellMotion
+	m.lastFrame = v
+	v.FrameOutput = graphics
 	return v
 }
 
@@ -320,6 +350,10 @@ func browse(root string, items []entry) error {
 		m.chosen = nil
 		_, err := tea.NewProgram(m).Run()
 		m.images.close(os.Stdout)
+		m.motion.stop()
+		m.cards = nil
+		m.lastFrame = tea.View{}
+		m.reuseFrame = false
 		if err != nil {
 			return err
 		}

@@ -54,13 +54,29 @@ func (g gridLayout) origin(index int) (int, int) {
 
 func (g gridLayout) active() bool { return g.cols > 0 }
 
+func (g gridLayout) bodyHeight() int { return g.rows*g.strideY() - gridRowGap }
+
+func (g gridLayout) maxOffset(count int) int {
+	return max(0, (count+g.cols-1)/g.cols-g.rows) * g.strideY()
+}
+
+// Grid offsets count terminal lines. The first visible card can start above
+// the viewport, or one line below it when the first line is a gutter.
+func (m *browser) gridWindow() (first, shift int) {
+	g := m.grid
+	row := (m.viewportOffset + gridRowGap) / g.strideY()
+	return row * g.cols, m.viewportOffset - row*g.strideY()
+}
+
 func (m *browser) gridItems() []list.Item {
-	if !m.grid.active() {
+	g := m.grid
+	if !g.active() {
 		return nil
 	}
 	items := m.list.VisibleItems()
-	start := min(len(items), m.viewportOffset*m.grid.cols)
-	return items[start:min(len(items), start+m.grid.rows*m.grid.cols)]
+	first, shift := m.gridWindow()
+	rows := (g.bodyHeight() + shift + g.strideY() - 1) / g.strideY()
+	return items[min(first, len(items)):min(len(items), first+rows*g.cols)]
 }
 
 func (m *browser) moveGrid(key string) bool {
@@ -96,7 +112,7 @@ func (m *browser) moveGrid(key string) bool {
 func (m *browser) gridView() string {
 	g := m.grid
 	items := m.gridItems()
-	first := m.viewportOffset * g.cols
+	first, shift := m.gridWindow()
 	title := lipgloss.NewStyle().Foreground(m.accent).Bold(true).Render("VAULT")
 	location := displayText(m.root)
 	if m.list.FilterState() == list.FilterApplied {
@@ -123,22 +139,46 @@ func (m *browser) gridView() string {
 		help = "enter apply   esc cancel"
 	}
 
-	var rows []string
-	for row := 0; row < len(items); row += g.cols {
-		cells := []string{strings.Repeat(" ", g.inset)}
-		for i := row; i < min(len(items), row+g.cols); i++ {
-			if i > row {
-				cells = append(cells, strings.Repeat(" ", gridColumnGap))
-			}
-			cells = append(cells, m.gridCell(items[i].(videoItem), first+i == m.list.Index()))
+	// Reuse the formatted card lines while the viewport slides over them.
+	// Only entering cards and changes to selection or thumbnail need layout.
+	lines := make([]strings.Builder, m.height-gridTop-3)
+	visible := make(map[string]cardLines, len(items))
+	for i, raw := range items {
+		item := raw.(videoItem)
+		img := m.images.cache[item.path]
+		selected := first+i == m.list.Index()
+		card := m.cards[item.path]
+		if card.lines == nil || card.image != img || card.selected != selected {
+			card = cardLines{img, selected, strings.Split(m.gridCell(item, selected), "\n")}
 		}
-		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, cells...))
+		visible[item.path] = card
+		row := i/g.cols*g.strideY() - shift
+		for line := max(0, -row); line < min(len(card.lines), g.bodyHeight()-row); line++ {
+			dst := &lines[row+line]
+			if i%g.cols == 0 {
+				dst.WriteString(strings.Repeat(" ", g.inset))
+			} else {
+				dst.WriteString(strings.Repeat(" ", gridColumnGap))
+			}
+			dst.WriteString(card.lines[line])
+		}
 	}
+	m.cards = visible
 	if len(items) == 0 {
-		rows = append(rows, m.muted.Render("No matching videos"))
+		lines[0].WriteString(m.muted.Render("No matching videos"))
 	}
-	body := lipgloss.NewStyle().Height(m.height - gridTop - 3).Render(strings.Join(rows, strings.Repeat("\n", 1+gridRowGap)))
-	return header + "\n\n" + body + "\n\n" + m.muted.Render(ansi.Truncate(help, w, "…"))
+	var body strings.Builder
+	for i := range lines {
+		body.WriteString(lines[i].String())
+		body.WriteByte('\n')
+	}
+	return header + "\n\n" + body.String() + "\n" + m.muted.Render(ansi.Truncate(help, w, "…"))
+}
+
+type cardLines struct {
+	image    *gridImage
+	selected bool
+	lines    []string
 }
 
 func (m *browser) gridCell(item videoItem, selected bool) string {
