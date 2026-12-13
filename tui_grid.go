@@ -11,10 +11,16 @@ import (
 
 // Outer margin, header and gap. Mouse events use zero-based coordinates,
 // while Kitty positions its cursor in one-based terminal cells.
-const gridTop = 3
+const (
+	gridTop       = 3
+	gridColumnGap = 3
+	gridRowGap    = 1
+)
 
 type gridLayout struct {
 	cols, rows, width, height int
+	inset                     int
+	cellAspect                float64 // cell height divided by cell width in pixels
 }
 
 func layoutGrid(width, height int) gridLayout {
@@ -22,9 +28,28 @@ func layoutGrid(width, height int) gridLayout {
 	if w < 20 || h < 7 {
 		return gridLayout{}
 	}
-	cols := max(1, w/25)
-	rows := max(1, h/9)
-	return gridLayout{cols, rows, min(40, w/cols), min(14, h/rows)}
+	cols := min(5, max(1, (w+gridColumnGap)/35))
+	cardWidth := (w - (cols-1)*gridColumnGap) / cols
+	// Aim for a 16:9 image above the title, metadata and borders. Leave
+	// room for a second row in a standard 80x24 terminal.
+	target := 4 + gridRowGap + (cardWidth-2)*9/32
+	rows := max(1, (h+gridRowGap+target/2)/target)
+	if h >= 2*8+gridRowGap {
+		rows = max(2, rows)
+	}
+	return gridLayout{
+		cols: cols, rows: rows, width: cardWidth,
+		height:     (h - (rows-1)*gridRowGap) / rows,
+		inset:      (w + gridColumnGap) % cols / 2,
+		cellAspect: 2,
+	}
+}
+
+func (g gridLayout) strideX() int { return g.width + gridColumnGap }
+func (g gridLayout) strideY() int { return g.height + gridRowGap }
+
+func (g gridLayout) origin(index int) (int, int) {
+	return 2 + g.inset + index%g.cols*g.strideX(), gridTop + index/g.cols*g.strideY()
 }
 
 func (g gridLayout) active() bool { return g.cols > 0 }
@@ -100,8 +125,11 @@ func (m *browser) gridView() string {
 
 	var rows []string
 	for row := 0; row < len(items); row += g.cols {
-		var cells []string
+		cells := []string{strings.Repeat(" ", g.inset)}
 		for i := row; i < min(len(items), row+g.cols); i++ {
+			if i > row {
+				cells = append(cells, strings.Repeat(" ", gridColumnGap))
+			}
 			cells = append(cells, m.gridCell(items[i].(videoItem), first+i == m.list.Index()))
 		}
 		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, cells...))
@@ -109,7 +137,7 @@ func (m *browser) gridView() string {
 	if len(items) == 0 {
 		rows = append(rows, m.muted.Render("No matching videos"))
 	}
-	body := lipgloss.NewStyle().Height(m.height - gridTop - 3).Render(strings.Join(rows, "\n"))
+	body := lipgloss.NewStyle().Height(m.height - gridTop - 3).Render(strings.Join(rows, strings.Repeat("\n", 1+gridRowGap)))
 	return header + "\n\n" + body + "\n\n" + m.muted.Render(ansi.Truncate(help, w, "…"))
 }
 

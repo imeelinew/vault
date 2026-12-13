@@ -14,7 +14,9 @@ import (
 	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 	"golang.org/x/text/unicode/norm"
 )
@@ -58,6 +60,7 @@ type browser struct {
 	width, height      int
 	preview            bool
 	grid               gridLayout
+	cellAspect         float64
 	images             gridImages
 	chosen             *entry
 	delegate           list.DefaultDelegate
@@ -161,6 +164,9 @@ func (m *browser) resize(width, height int) {
 	m.grid = gridLayout{}
 	if m.preview {
 		m.grid = layoutGrid(width, height)
+		if m.grid.active() && m.cellAspect > 0 {
+			m.grid.cellAspect = m.cellAspect
+		}
 	}
 	m.list.SetSize(max(8, width-4), max(6, height-4))
 	if previous != m.grid {
@@ -182,6 +188,9 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case gridPaintMsg:
 		return m, m.paintGrid()
 	case tea.RawMsg:
+		if msg.Msg == ansi.WindowOp(16) {
+			return m, nil
+		}
 		m.images.painting = false
 		return m, m.refreshGrid()
 	}
@@ -190,7 +199,23 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.BackgroundColorMsg:
 		m.applyTheme(msg.IsDark())
 	case tea.WindowSizeMsg:
+		// Some terminals report pixel dimensions through the PTY, others
+		// respond to the cell-size query with a CellSizeEvent.
+		fd := int(os.Stdout.Fd())
+		if ws, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ); err == nil &&
+			ws.Xpixel > 0 && ws.Ypixel > 0 && ws.Col > 0 && ws.Row > 0 {
+			m.cellAspect = (float64(ws.Ypixel) / float64(ws.Row)) / (float64(ws.Xpixel) / float64(ws.Col))
+		} else if term.IsTerminal(fd) && os.Getenv("TERM") != "dumb" {
+			cmd = tea.Raw(ansi.WindowOp(16))
+		}
 		m.resize(msg.Width, msg.Height)
+	case uv.CellSizeEvent:
+		if msg.Width > 0 && msg.Height > 0 {
+			m.cellAspect = float64(msg.Height) / float64(msg.Width)
+			if m.grid.active() {
+				m.grid.cellAspect = m.cellAspect
+			}
+		}
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit

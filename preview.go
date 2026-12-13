@@ -126,8 +126,13 @@ func deletePreview(w io.Writer, id int, release bool) {
 
 func renderPreview(w io.Writer, id int, data []byte, pos placement) {
 	fmt.Fprintf(w, "\x1b[%d;%dH", pos.y, pos.x)
+	// Specifying both c and r stretches the image to whole cell boundaries.
+	dimension := fmt.Sprintf("r=%d", pos.h)
+	if pos.fitWidth {
+		dimension = fmt.Sprintf("c=%d", pos.w)
+	}
 	if len(data) == 0 {
-		fmt.Fprintf(w, "\x1b_Ga=p,i=%d,c=%d,r=%d,C=1,z=-1,q=2\x1b\\", id, pos.w, pos.h)
+		fmt.Fprintf(w, "\x1b_Ga=p,i=%d,%s,C=1,z=-1,q=2\x1b\\", id, dimension)
 		return
 	}
 	var encoded [4096]byte
@@ -142,7 +147,7 @@ func renderPreview(w io.Writer, id int, data []byte, pos placement) {
 			more = 1
 		}
 		if first {
-			fmt.Fprintf(w, "\x1b_Ga=T,t=d,f=100,i=%d,c=%d,r=%d,C=1,z=-1,q=2,m=%d;", id, pos.w, pos.h, more)
+			fmt.Fprintf(w, "\x1b_Ga=T,t=d,f=100,i=%d,%s,C=1,z=-1,q=2,m=%d;", id, dimension, more)
 			first = false
 		} else {
 			fmt.Fprintf(w, "\x1b_Gq=2,m=%d;", more)

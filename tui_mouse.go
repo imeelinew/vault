@@ -139,7 +139,9 @@ func (m *browser) libraryTop() int {
 func (m *browser) inLibrary(x, y int) bool {
 	top := m.libraryTop()
 	if g := m.grid; g.active() {
-		return x >= 2 && x < 2+g.cols*g.width && y >= top && y < top+g.rows*g.height
+		left, _ := g.origin(0)
+		return x >= left && x < left+g.cols*g.strideX()-gridColumnGap &&
+			y >= top && y < top+g.rows*g.strideY()-gridRowGap
 	}
 	return top >= 0 && x >= 2 && x < 2+m.list.Width() && y >= top &&
 		y < min(m.height-1, top+m.viewportRows())
@@ -151,9 +153,13 @@ func (m *browser) itemAt(x, y int) (int, bool) {
 	}
 	row := y - m.libraryTop()
 	if g := m.grid; g.active() {
-		col := (x - 2) / g.width
-		index := (m.viewportOffset+row/g.height)*g.cols + col
-		return index, col < g.cols && row/g.height < g.rows && index < len(m.list.VisibleItems())
+		left, _ := g.origin(0)
+		x -= left
+		if x%g.strideX() >= g.width || row%g.strideY() >= g.height {
+			return 0, false
+		}
+		index := (m.viewportOffset+row/g.strideY())*g.cols + x/g.strideX()
+		return index, index < len(m.list.VisibleItems())
 	}
 	rows := m.treeLines()
 	row += m.viewportOffset

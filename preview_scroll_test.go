@@ -37,7 +37,7 @@ func (w *previewOutput) take() string {
 func TestGridScrollReusesTerminalImages(t *testing.T) {
 	m := mouseBrowser(t, 40)
 	m.preview = true
-	m.resize(120, 36)
+	m.resize(160, 40)
 	m.images = newGridImages(true)
 	var data bytes.Buffer
 	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 16, 16))); err != nil {
@@ -50,7 +50,7 @@ func TestGridScrollReusesTerminalImages(t *testing.T) {
 	}
 	capacity := m.grid.rows * m.grid.cols
 	output := &previewOutput{}
-	p := tea.NewProgram(m, tea.WithInput(nil), tea.WithOutput(output), tea.WithWindowSize(120, 36), tea.WithoutSignalHandler())
+	p := tea.NewProgram(m, tea.WithInput(nil), tea.WithOutput(output), tea.WithWindowSize(160, 40), tea.WithoutSignalHandler())
 	done := make(chan error, 1)
 	go func() { _, err := p.Run(); done <- err }()
 	defer func() {

@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -18,17 +19,27 @@ const (
 	gridLoadLimit = 3
 )
 
-type placement struct{ x, y, w, h int }
+type placement struct {
+	x, y, w, h int
+	fitWidth   bool
+}
 
 func (g gridLayout) position(index, width, height int) placement {
-	// A terminal cell is roughly twice as tall as it is wide.
+	x, y := g.origin(index)
 	w, h := g.width-2, g.height-4
-	cols := min(w, max(1, (2*h*width+height/2)/height))
-	rows := min(h, max(1, (w*height+width)/(2*width)))
+	// The unconstrained dimension is only an estimate for centering and
+	// text-mode previews. Kitty computes it from the PNG in actual pixels.
+	colsPerRow := float64(width) / float64(height) * g.cellAspect
+	fitWidth := float64(w) <= float64(h)*colsPerRow
+	cols, rows := w, h
+	if fitWidth {
+		rows = max(1, int(math.Round(float64(w)/colsPerRow)))
+	} else {
+		cols = max(1, int(math.Round(float64(h)*colsPerRow)))
+	}
 	return placement{
-		4 + index%g.cols*g.width + (w-cols)/2,
-		gridTop + 2 + index/g.cols*g.height + (h-rows)/2,
-		cols, rows,
+		x: x + 2 + (w-cols)/2, y: y + 2 + (h-rows)/2,
+		w: cols, h: rows, fitWidth: fitWidth,
 	}
 }
 
