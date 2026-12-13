@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	bprogress "charm.land/bubbles/v2/progress"
@@ -12,32 +14,74 @@ import (
 )
 
 type progress struct {
-	total, completed int
-	done, weight     float64
-	fileSize         int64
-	unlock, terminal bool
-	last             time.Time
+	mu                      sync.Mutex
+	total, completed        int
+	previews, ready, reused int
+	stage                   string
+	fileSize, copied        int64
+	unlock, terminal        bool
+	last                    time.Time
 }
 
-func newProgress(total int, unlock bool) *progress {
-	p := &progress{total: total, unlock: unlock, weight: 0.8,
+func newProgress(items []entry, unlock bool) *progress {
+	p := &progress{unlock: unlock,
 		terminal: term.IsTerminal(int(os.Stderr.Fd())) && os.Getenv("TERM") != "dumb"}
-	if unlock {
-		p.weight = 1
+	for _, e := range items {
+		if e.locked == unlock {
+			p.total++
+		}
 	}
-	p.draw(false, nil)
+	if !unlock {
+		p.previews = len(items)
+	}
+	if p.total > 0 {
+		p.draw(false, nil)
+	}
 	return p
 }
 
+func (p *progress) startFile(size int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.fileSize = size
+}
+
 func (p *progress) add(n int) {
-	if p.fileSize > 0 {
-		p.advance(p.weight * float64(n) / float64(p.fileSize))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.copied += int64(n)
+	p.tick()
+}
+
+func (p *progress) fileDone() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.completed++
+	p.copied, p.fileSize = 0, 0
+	p.tick()
+}
+
+func (p *progress) cacheStage(stage string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stage != stage {
+		p.stage = stage
+		p.draw(false, nil)
 	}
 }
 
-func (p *progress) advance(n float64) {
-	p.done += n
-	if time.Since(p.last) >= 80*time.Millisecond {
+func (p *progress) previewDone(reused bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ready++
+	if reused {
+		p.reused++
+	}
+	p.tick()
+}
+
+func (p *progress) tick() {
+	if p.terminal && time.Since(p.last) >= 80*time.Millisecond {
 		p.draw(false, nil)
 	}
 }
@@ -45,31 +89,38 @@ func (p *progress) advance(n float64) {
 func (p *progress) finish(err error) { p.draw(true, err) }
 
 func (p *progress) draw(final bool, err error) {
-	verb, color := "Locking", lipgloss.Color("#60A5FA")
-	if p.unlock {
-		verb = "Unlocking"
-	}
-	percent := 0
+	var labels []string
 	if p.total > 0 {
-		percent = min(99, int(100*p.done/float64(p.total)))
-	}
-	if final {
-		if err == nil {
-			verb, percent = "Locked", 100
+		verb := "Encrypting"
+		if p.unlock {
+			verb = "Restoring"
+		}
+		if final || p.completed == p.total {
+			verb = "Encrypted"
 			if p.unlock {
-				verb = "Unlocked"
-			}
-		} else {
-			verb, color = "Lock failed", lipgloss.Color("#F87171")
-			if p.unlock {
-				verb = "Unlock failed"
+				verb = "Restored"
 			}
 		}
+		labels = append(labels, fmt.Sprintf("%s %d/%d", verb, p.completed, p.total))
 	}
+	if p.previews > 0 && (p.stage != "" || final) {
+		stage := p.stage
+		if final || p.ready == p.previews {
+			stage = "Previews ready"
+		}
+		labels = append(labels, fmt.Sprintf("%s %d/%d", stage, p.ready, p.previews))
+	}
+	if final && p.reused > 0 {
+		labels = append(labels, fmt.Sprintf("%d cached", p.reused))
+	}
+	color := lipgloss.Color("#60A5FA")
+	if err != nil {
+		color = lipgloss.Color("#F87171")
+		labels = append(labels, "Errors")
+	}
+	status := strings.Join(labels, " · ")
 	if !p.terminal {
-		if final {
-			fmt.Fprintf(os.Stderr, "%s · %d/%d videos\n", verb, p.completed, p.total)
-		}
+		fmt.Fprintln(os.Stderr, status)
 		return
 	}
 	p.last = time.Now()
@@ -77,20 +128,21 @@ func (p *progress) draw(final bool, err error) {
 	if sizeErr != nil {
 		width = 80
 	}
-	endColor := lipgloss.Color("#93C5FD")
-	if final {
-		endColor = color
+	done := float64(p.completed) + 0.25*float64(p.ready)
+	if p.fileSize > 0 {
+		done += float64(p.copied) / float64(p.fileSize)
 	}
-	bar := bprogress.New(bprogress.WithWidth(min(36, max(4, width-32))),
-		bprogress.WithoutPercentage(), bprogress.WithColors(color, endColor))
-	label := fmt.Sprintf("%s  %s  %3d%%  %s",
-		lipgloss.NewStyle().Foreground(color).Bold(true).Render(verb),
-		bar.ViewAs(float64(percent)/100), percent,
-		lipgloss.NewStyle().Faint(true).Render(fmt.Sprintf("%d/%d", p.completed, p.total)))
+	fraction := done / (float64(p.total) + 0.25*float64(p.previews))
+	label := lipgloss.NewStyle().Foreground(color).Bold(true).Render(status)
+	if available := width - ansi.StringWidth(status) - 10; available >= 4 {
+		bar := bprogress.New(bprogress.WithWidth(min(36, available)),
+			bprogress.WithoutPercentage(), bprogress.WithColors(color, lipgloss.Color("#93C5FD")))
+		label += fmt.Sprintf("  %s %3d%%", bar.ViewAs(fraction), int(100*fraction))
+	}
 	if os.Getenv("NO_COLOR") != "" {
 		label = ansi.Strip(label)
 	}
-	fmt.Fprint(os.Stderr, "\r\x1b[2K", ansi.Truncate(label, max(1, width-1), ""))
+	fmt.Fprint(os.Stderr, "\r\x1b[2K", ansi.Truncate(label, max(1, width-1), "…"))
 	if final {
 		fmt.Fprintln(os.Stderr)
 	}

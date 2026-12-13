@@ -1,13 +1,17 @@
-# vault
+# Vault
 
-A macOS video hiding tool that plays videos through IINA.
+Browse video thumbnails in a macOS terminal after authenticating with Touch ID. Play videos in IINA.
 
 ```sh
-v [directory]          # browse and play
-v lock [directory]     # hide videos
-v unlock [directory]   # restore videos
+vault [directory]         # browse and play
+vault lock [directory]    # encrypt videos and cache previews
+vault unlock [directory]  # restore videos and remove their cached previews
 ```
 
-`[directory]` defaults to the current directory.
+The directory defaults to the current directory and includes subdirectories. Build with `go build -o vault .`. Playback requires the IINA CLI. Generating previews requires `ffmpeg` and `ffprobe`.
 
-While browsing, use the arrow keys to move, the trackpad or wheel to scroll, click to select, double-click or press `Enter` to play, `/` to search, `p` to preview, and `q` to quit.
+Use the arrow keys to move, the trackpad or wheel to scroll, a click to select, and a double-click or `Enter` to play. Press `/` to search by video or folder, `p` to switch between grid and directory tree, and `q` to quit. Ghostty, Kitty and Rex display images directly. Other color terminals use colored text blocks.
+
+`vault lock` caches each video's midpoint frame in a sibling `.vault-thumbnails` directory while encrypting subsequent videos. The terminal shows progress for each task. Run it again to repair missing or damaged previews. Browsing locked videos reads only cached previews. Previews of plain videos stay in memory.
+
+**Privacy** The video and thumbnail formats use a fixed key built into Vault. Touch ID controls access through the app. The files have no password protection.

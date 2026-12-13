@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"image/color"
-	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +21,7 @@ import (
 
 var (
 	playKey    = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "play"))
-	previewKey = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "preview"))
+	previewKey = key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "grid"))
 )
 
 // Compose display text without changing filenames on disk.
@@ -54,24 +52,21 @@ func videoSize(n int64) string {
 	return fmt.Sprintf("%.0f KB", float64(n)/1024)
 }
 
-type previewPaintMsg int
-
 type browser struct {
-	root                        string
-	list                        list.Model
-	width, height, previewWidth int
-	preview                     bool
-	image                       []byte
-	previewPath, previewStatus  string
-	generation                  int
-	chosen                      *entry
-	delegate                    list.DefaultDelegate
-	viewportOffset              int
-	lastClick                   time.Time
-	lastClickIndex              int
-	accent                      color.Color
-	text, muted, panel          lipgloss.Style
-	selection                   lipgloss.Style
+	root               string
+	list               list.Model
+	width, height      int
+	preview            bool
+	grid               gridLayout
+	images             gridImages
+	chosen             *entry
+	delegate           list.DefaultDelegate
+	viewportOffset     int
+	lastClick          time.Time
+	lastClickIndex     int
+	accent             color.Color
+	text, muted, panel lipgloss.Style
+	selection          lipgloss.Style
 }
 
 func newBrowser(root string, items []entry) *browser {
@@ -105,7 +100,11 @@ func newBrowser(root string, items []entry) *browser {
 		}
 		return ranks
 	}
-	m := &browser{root: root, list: l, preview: graphicsSupported()}
+	native := graphicsSupported()
+	m := &browser{
+		root: root, list: l, images: newGridImages(native),
+		preview: native || (os.Getenv("TERM") != "dumb" && os.Getenv("NO_COLOR") == ""),
+	}
 	m.applyTheme(true)
 	m.resize(80, 24)
 	return m
@@ -158,53 +157,40 @@ func (m *browser) applyTheme(dark bool) {
 
 func (m *browser) resize(width, height int) {
 	m.width, m.height = width, height
-	m.previewWidth = 0
-	if m.preview && width >= 96 && height >= 16 {
-		m.previewWidth = min(46, width/3)
+	previous := m.grid
+	m.grid = gridLayout{}
+	if m.preview {
+		m.grid = layoutGrid(width, height)
 	}
-	listWidth := width - 4
-	if m.previewWidth > 0 {
-		listWidth -= m.previewWidth + 3
+	m.list.SetSize(max(8, width-4), max(6, height-4))
+	if previous != m.grid {
+		m.viewportOffset = 0
+		m.lastClick = time.Time{}
 	}
-	m.list.SetSize(max(8, listWidth), max(6, height-4))
-	m.clampViewport(false)
+	m.clampViewport(previous != m.grid)
 }
 
 func (m *browser) Init() tea.Cmd {
-	return tea.Batch(tea.RequestBackgroundColor, m.refreshPreview(true))
+	return tea.Batch(tea.RequestBackgroundColor, m.refreshGrid())
 }
 
 func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if paint, ok := msg.(previewPaintMsg); ok {
-		if int(paint) != m.generation || len(m.image) == 0 || m.previewWidth == 0 {
-			return m, nil
-		}
-		config, err := png.DecodeConfig(bytes.NewReader(m.image))
-		if err != nil {
-			return m, nil
-		}
-		// Bound portrait images by the available height as well as width.
-		columns := min(m.previewWidth-4, max(1, (m.height-14)*2*config.Width/config.Height))
-		column := m.list.Width() + 6 + (m.previewWidth-4-columns)/2
-		var output bytes.Buffer
-		output.WriteString("\x1b7")
-		deletePreview(&output)
-		renderPreview(&output, m.image, column, 11, columns)
-		output.WriteString("\x1b8")
-		return m, tea.Raw(output.String())
-	}
-	if _, ok := msg.(tea.RawMsg); ok {
-		return m, nil
+	switch msg := msg.(type) {
+	case gridImageMsg:
+		m.images.loaded(msg)
+		return m, m.refreshGrid()
+	case gridPaintMsg:
+		return m, m.paintGrid()
+	case tea.RawMsg:
+		m.images.painting = false
+		return m, m.refreshGrid()
 	}
 	var cmd tea.Cmd
-	forcePreview := false
 	switch msg := msg.(type) {
 	case tea.BackgroundColorMsg:
 		m.applyTheme(msg.IsDark())
-		forcePreview = true
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
-		forcePreview = true
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
@@ -218,10 +204,15 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, tea.Quit
 				}
 			case "p":
-				m.preview = !m.preview && graphicsSupported()
+				m.preview = !m.preview
 				m.resize(m.width, m.height)
-				return m, m.refreshPreview(true)
+				return m, m.refreshGrid()
 			}
+		}
+		if m.grid.active() && !m.list.SettingFilter() && m.moveGrid(msg.String()) {
+			m.lastClick = time.Time{}
+			m.clampViewport(true)
+			return m, m.refreshGrid()
 		}
 		keys := m.list.KeyMap
 		follow := m.list.SettingFilter() || key.Matches(msg,
@@ -234,16 +225,18 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.inLibrary(msg.X, msg.Y) {
 			return m, nil
 		}
-		// Move only the viewport, two tree rows per event.
+		step := 2
+		if m.grid.active() {
+			step = 1
+		}
 		switch msg.Button {
 		case tea.MouseWheelUp:
-			m.viewportOffset -= 2
+			m.viewportOffset -= step
 		case tea.MouseWheelDown:
-			m.viewportOffset += 2
+			m.viewportOffset += step
 		}
 		m.lastClick = time.Time{}
 		m.clampViewport(false)
-		return m, nil
 	case tea.MouseClickMsg:
 		index, ok := m.itemAt(msg.X, msg.Y)
 		if msg.Button != tea.MouseLeft || !ok || m.list.SettingFilter() {
@@ -267,61 +260,21 @@ func (m *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	default:
 		m.list, cmd = m.list.Update(msg)
 	}
-	return m, tea.Batch(cmd, m.refreshPreview(forcePreview))
-}
-
-func (m *browser) refreshPreview(force bool) tea.Cmd {
-	path := ""
-	item, selected := m.list.SelectedItem().(videoItem)
-	if selected && m.previewWidth > 0 {
-		path = item.path
-	}
-	if !force && path == m.previewPath {
-		return nil
-	}
-	m.generation++
-	if path != m.previewPath {
-		clear(m.image)
-		m.image = nil
-		m.previewPath, m.previewStatus = path, ""
-		if path != "" {
-			data, err := readThumbnailCache(item.entry)
-			if err != nil {
-				m.previewStatus = "No cached preview\nRun v lock to prepare it."
-			} else {
-				m.image = data
-			}
-		}
-	}
-	var output bytes.Buffer
-	deletePreview(&output)
-	generation := m.generation
-	// Paint after the text frame; terminal graphics bypass cell rendering.
-	return tea.Sequence(tea.Raw(output.String()), tea.Tick(20*time.Millisecond, func(time.Time) tea.Msg {
-		return previewPaintMsg(generation)
-	}))
+	return m, tea.Batch(cmd, m.refreshGrid())
 }
 
 func (m *browser) View() tea.View {
-	header := lipgloss.NewStyle().Foreground(m.accent).Bold(true).Render("VAULT") + "  " + m.muted.Render(ansi.Truncate(displayText(m.root), max(1, m.width-13), "…"))
-	body := lipgloss.NewStyle().Width(m.list.Width()).Render(m.libraryView())
-	if m.previewWidth > 0 {
-		content := lipgloss.NewStyle().Foreground(m.accent).Bold(true).Render("PREVIEW")
-		if item, ok := m.list.SelectedItem().(videoItem); ok {
-			content += "\n\n" + lipgloss.NewStyle().Width(m.previewWidth-4).Height(2).MaxHeight(2).Bold(true).Render(item.Title())
-			content += "\n" + m.muted.Render(videoSize(item.size))
-			if m.previewStatus != "" {
-				content += "\n\n" + m.muted.Render(m.previewStatus)
-			}
-		} else {
-			content += "\n\n" + m.muted.Render("No video selected")
-		}
-		right := m.panel.Width(m.previewWidth).Height(max(1, m.height-4)).Padding(0, 1).Render(content)
-		body = lipgloss.JoinHorizontal(lipgloss.Top, body, " ", right)
+	var content string
+	if m.grid.active() {
+		content = m.gridView()
+	} else {
+		header := lipgloss.NewStyle().Foreground(m.accent).Bold(true).Render("VAULT") + "  " + m.muted.Render(ansi.Truncate(displayText(m.root), max(1, m.width-13), "…"))
+		body := lipgloss.NewStyle().Width(m.list.Width()).Render(m.libraryView())
+		content = header + "\n\n" + body
 	}
-	v := tea.NewView(m.text.Margin(1, 2).Render(header + "\n\n" + body))
+	v := tea.NewView(m.text.Margin(1, 2).Render(content))
 	v.AltScreen = true
-	v.DisableScrollOptimization = m.previewWidth > 0
+	v.DisableScrollOptimization = m.grid.active() && m.images.native
 	v.MouseMode = tea.MouseModeCellMotion
 	return v
 }
@@ -338,20 +291,18 @@ func browse(root string, items []entry) error {
 		return fmt.Errorf("browse requires a terminal")
 	}
 	m := newBrowser(root, items)
-	defer func() { clear(m.image); deletePreview(os.Stdout) }()
 	for {
 		m.chosen = nil
-		if _, err := tea.NewProgram(m).Run(); err != nil {
+		_, err := tea.NewProgram(m).Run()
+		m.images.close(os.Stdout)
+		if err != nil {
 			return err
 		}
-		deletePreview(os.Stdout)
 		if m.chosen == nil {
 			return nil
 		}
 		if err := play(*m.chosen); err != nil {
 			return err
 		}
-		clear(m.image)
-		m.image, m.previewPath = nil, ""
 	}
 }

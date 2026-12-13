@@ -45,7 +45,7 @@ func thumbnail(ctx context.Context, e entry) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Decode only during lock's cache preparation, through a loopback stream.
+	// Extract a frame through the short-lived loopback stream.
 	cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
 		"-threads", "1", "-protocol_whitelist", "http,tcp", "-rw_timeout", "5000000", "-ss", strconv.FormatFloat(midpoint, 'f', 6, 64), "-i", url,
 		"-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1",
@@ -114,13 +114,22 @@ func graphicsSupported() bool {
 	return strings.Contains(os.Getenv("TERM"), "ghostty") || os.Getenv("TERM") == "xterm-rex" || os.Getenv("KITTY_WINDOW_ID") != ""
 }
 
-func deletePreview(w io.Writer) { fmt.Fprintf(w, "\x1b_Ga=d,d=I,i=%d,q=2\x1b\\", previewImageID) }
+// Lowercase i hides placements but retains the terminal's decoded pixels.
+// Uppercase I releases them as well, on eviction or exit.
+func deletePreview(w io.Writer, id int, release bool) {
+	mode := "i"
+	if release {
+		mode = "I"
+	}
+	fmt.Fprintf(w, "\x1b_Ga=d,d=%s,i=%d,q=2\x1b\\", mode, id)
+}
 
-func renderPreview(w io.Writer, data []byte, column, row, columns int) {
+func renderPreview(w io.Writer, id int, data []byte, pos placement) {
+	fmt.Fprintf(w, "\x1b[%d;%dH", pos.y, pos.x)
 	if len(data) == 0 {
+		fmt.Fprintf(w, "\x1b_Ga=p,i=%d,c=%d,r=%d,C=1,z=-1,q=2\x1b\\", id, pos.w, pos.h)
 		return
 	}
-	fmt.Fprintf(w, "\x1b[%d;%dH", row, column)
 	var encoded [4096]byte
 	first := true
 	for len(data) > 0 {
@@ -133,9 +142,7 @@ func renderPreview(w io.Writer, data []byte, column, row, columns int) {
 			more = 1
 		}
 		if first {
-			// Specify width only: the terminal computes height from the PNG's
-			// actual aspect ratio, including portrait videos and resized cells.
-			fmt.Fprintf(w, "\x1b_Ga=T,t=d,f=100,i=%d,c=%d,C=1,z=-1,q=2,m=%d;", previewImageID, columns, more)
+			fmt.Fprintf(w, "\x1b_Ga=T,t=d,f=100,i=%d,c=%d,r=%d,C=1,z=-1,q=2,m=%d;", id, pos.w, pos.h, more)
 			first = false
 		} else {
 			fmt.Fprintf(w, "\x1b_Gq=2,m=%d;", more)

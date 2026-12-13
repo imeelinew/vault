@@ -4,7 +4,7 @@
 #import <LocalAuthentication/LocalAuthentication.h>
 #include <string.h>
 
-char *vault_authenticate(void) {
+char *vault_authenticate(const char *reason) {
     @autoreleasepool {
         LAContext *context = [[LAContext alloc] init];
         context.localizedFallbackTitle = @"";
@@ -18,7 +18,7 @@ char *vault_authenticate(void) {
         __block BOOL authenticated = NO;
         __block NSString *failure = @"Authentication failed";
         [context evaluatePolicy:policy
-                localizedReason:@"验证指纹以访问 vault"
+                localizedReason:[NSString stringWithUTF8String:reason]
                           reply:^(BOOL success, NSError *replyError) {
             authenticated = success;
             failure = replyError.localizedDescription ?: @"Authentication failed";

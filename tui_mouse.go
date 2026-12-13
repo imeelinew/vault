@@ -28,6 +28,15 @@ func (d viewportDelegate) Render(w io.Writer, _ list.Model, _ int, _ list.Item) 
 func (m *browser) viewportCapacity() int { return max(1, m.list.Paginator.PerPage) }
 
 func (m *browser) clampViewport(follow bool) {
+	if g := m.grid; g.active() {
+		if follow {
+			row := m.list.Index() / g.cols
+			m.viewportOffset = min(row, max(m.viewportOffset, row-g.rows+1))
+		}
+		totalRows := (len(m.list.VisibleItems()) + g.cols - 1) / g.cols
+		m.viewportOffset = max(0, min(m.viewportOffset, totalRows-g.rows))
+		return
+	}
 	rows := m.treeLines()
 	capacity := m.viewportRows()
 	if follow {
@@ -114,6 +123,9 @@ func (m *browser) treeItemLines(index, width int) []string {
 // Ask the list renderer where content begins so clicks track the actual title,
 // search/status bars and their styles, rather than hard-coding header heights.
 func (m *browser) libraryTop() int {
+	if m.grid.active() {
+		return gridTop
+	}
 	const marker = "VAULT_VIEWPORT_START"
 	view := m.viewportList(marker)
 	frame := view.View()
@@ -126,6 +138,9 @@ func (m *browser) libraryTop() int {
 
 func (m *browser) inLibrary(x, y int) bool {
 	top := m.libraryTop()
+	if g := m.grid; g.active() {
+		return x >= 2 && x < 2+g.cols*g.width && y >= top && y < top+g.rows*g.height
+	}
 	return top >= 0 && x >= 2 && x < 2+m.list.Width() && y >= top &&
 		y < min(m.height-1, top+m.viewportRows())
 }
@@ -135,6 +150,11 @@ func (m *browser) itemAt(x, y int) (int, bool) {
 		return 0, false
 	}
 	row := y - m.libraryTop()
+	if g := m.grid; g.active() {
+		col := (x - 2) / g.width
+		index := (m.viewportOffset+row/g.height)*g.cols + col
+		return index, col < g.cols && row/g.height < g.rows && index < len(m.list.VisibleItems())
+	}
 	rows := m.treeLines()
 	row += m.viewportOffset
 	if row >= len(rows) {

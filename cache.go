@@ -21,7 +21,7 @@ import (
 
 const thumbnailCacheDir = ".vault-thumbnails"
 
-var errThumbnailCache = errors.New("preview unavailable; run v lock to build cache")
+var errThumbnailCache = errors.New("preview unavailable; run vault lock to build cache")
 
 // Include inode and change time so replacing a file, or editing it while
 // restoring its size/mtime, cannot reuse another video's thumbnail.
@@ -83,7 +83,7 @@ func readThumbnailCache(e entry) ([]byte, error) {
 	if err != nil {
 		return nil, errThumbnailCache
 	}
-	if _, err := png.DecodeConfig(bytes.NewReader(data)); err != nil {
+	if cfg, err := png.DecodeConfig(bytes.NewReader(data)); err != nil || cfg.Width > 480 || cfg.Height > 960 {
 		clear(data)
 		return nil, errThumbnailCache
 	}
@@ -143,7 +143,7 @@ func writeThumbnailCache(e entry) error {
 
 // Reconcile by identity, never by the ordering of directory entries. Only
 // lock generates images; browsing and unlock remove orphaned cache data.
-func maintainThumbnailCache(root string, generate bool, p *progress) error {
+func pruneThumbnailCache(root string) error {
 	items, err := scan(root)
 	if err != nil {
 		return err
@@ -159,7 +159,7 @@ func maintainThumbnailCache(root string, generate bool, p *progress) error {
 		}
 		live[path] = true
 	}
-	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -187,27 +187,24 @@ func maintainThumbnailCache(root string, generate bool, p *progress) error {
 			}
 		}
 		return filepath.SkipDir
-	}); err != nil {
-		return err
-	}
-	if !generate {
-		return nil
-	}
+	})
+}
+
+func prepareThumbnails(jobs <-chan entry, p *progress) error {
 	var failures []error
-	for _, e := range items {
-		if !e.locked {
-			continue
-		}
+	for e := range jobs {
 		data, err := readThumbnailCache(e)
 		clear(data)
 		if err != nil {
+			p.cacheStage("Generating preview cache")
 			if err := writeThumbnailCache(e); err != nil {
 				failures = append(failures, fmt.Errorf("thumbnail %s: %w", e.path, err))
 				continue
 			}
+		} else {
+			p.cacheStage("Reusing preview cache")
 		}
-		p.completed++
-		p.advance(0.2)
+		p.previewDone(err == nil)
 	}
 	return errors.Join(failures...)
 }

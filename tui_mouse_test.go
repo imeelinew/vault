@@ -12,6 +12,7 @@ import (
 
 func mouseBrowser(t *testing.T, count int) *browser {
 	t.Helper()
+	t.Setenv("TERM", "dumb")
 	t.Setenv("TMUX", "test") // No terminal graphics or thumbnail reads.
 	items := make([]entry, count)
 	for i := range items {

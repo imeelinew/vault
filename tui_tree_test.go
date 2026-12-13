@@ -9,6 +9,7 @@ import (
 )
 
 func TestDirectoryTreeRenderingAndClicks(t *testing.T) {
+	t.Setenv("TERM", "dumb")
 	t.Setenv("TMUX", "test")
 	m := newBrowser("/videos", []entry{
 		{path: "/videos/root.mp4", name: "root.mp4"},

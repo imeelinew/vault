@@ -21,7 +21,7 @@ const magic = "VAULTV1\n"
 const headerSize = 8 + 16 + 8 + 2 + 32
 const extension = ".vlt"
 
-// This is deliberately a format constant, not a secret. See README for recovery.
+// This is deliberately a format constant, not a secret.
 var formatKey = sha256.Sum256([]byte("vault-v1-reversible-video-obfuscation"))
 
 var videoExt = map[string]bool{
@@ -47,7 +47,7 @@ type header struct {
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "v:", err)
+		fmt.Fprintln(os.Stderr, "vault:", err)
 		os.Exit(1)
 	}
 }
@@ -56,7 +56,7 @@ func run(args []string) error {
 	return runWithAuthentication(args, authenticate)
 }
 
-func runWithAuthentication(args []string, auth func() error) error {
+func runWithAuthentication(args []string, auth func(string) error) error {
 	command, root := "browse", "."
 	if len(args) > 0 {
 		switch args[0] {
@@ -64,12 +64,12 @@ func runWithAuthentication(args []string, auth func() error) error {
 			command = args[0]
 			args = args[1:]
 		case "help", "-h", "--help":
-			fmt.Println("v [directory]       Browse and play\nv lock [directory]  Lock videos\nv unlock [directory]  Restore videos")
+			fmt.Println("vault [directory]         Browse and play\nvault lock [directory]    Encrypt videos and cache previews\nvault unlock [directory]  Restore videos")
 			return nil
 		}
 	}
 	if len(args) > 1 {
-		return errors.New("usage: v [directory] | v lock [directory] | v unlock [directory]")
+		return errors.New("usage: vault [directory] | vault lock [directory] | vault unlock [directory]")
 	}
 	if len(args) == 1 {
 		root = args[0]
@@ -97,25 +97,26 @@ func runWithAuthentication(args []string, auth func() error) error {
 	}
 	// Reject invalid or empty libraries before prompting. Browsing, playback,
 	// cache maintenance and all file changes still require authentication.
-	if err := auth(); err != nil {
+	reason := "浏览和播放此文件夹中的视频"
+	switch command {
+	case "lock":
+		reason = "加密此文件夹中的视频并生成预览图"
+	case "unlock":
+		reason = "还原此文件夹中的已加密视频"
+	}
+	if err := auth(reason); err != nil {
 		return fmt.Errorf("Touch ID: %w", err)
 	}
 	switch command {
 	case "lock", "unlock":
 		unlock := command == "unlock"
-		count := 0
-		for _, e := range items {
-			if !unlock || e.locked {
-				count++
-			}
-		}
-		p := newProgress(count, unlock)
+		p := newProgress(items, unlock)
 		processErr := process(items, unlock, p)
-		err := errors.Join(processErr, maintainThumbnailCache(root, !unlock, p))
+		err := errors.Join(processErr, pruneThumbnailCache(root))
 		p.finish(err)
 		return err
 	default:
-		if err := maintainThumbnailCache(root, false, nil); err != nil {
+		if err := pruneThumbnailCache(root); err != nil {
 			return err
 		}
 		return browse(root, items)
@@ -248,29 +249,37 @@ func writeHeader(w io.Writer, h header) error {
 	return err
 }
 
-func process(items []entry, unlock bool, p *progress) error {
-	for _, e := range items {
-		if e.locked != unlock {
-			if !unlock {
-				p.advance(0.8)
+func process(items []entry, unlock bool, p *progress) (err error) {
+	// Only published files enter the queue. One worker can prepare previews
+	// while the next video is encrypted. Drain it before pruning the cache.
+	if !unlock {
+		jobs := make(chan entry, len(items))
+		done := make(chan error, 1)
+		go func() { done <- prepareThumbnails(jobs, p) }()
+		defer func() {
+			close(jobs)
+			err = errors.Join(err, <-done)
+		}()
+		for _, e := range items {
+			if !e.locked {
+				path := e.path
+				p.startFile(e.size)
+				if err := lockOne(&e, p); err != nil {
+					return fmt.Errorf("%s: %w", path, err)
+				}
+				p.fileDone()
 			}
-			continue
+			jobs <- e
 		}
-		p.fileSize = e.size
-		var err error
-		if unlock {
-			err = unlockOne(e, p)
-		} else {
-			err = lockOne(e, p)
-		}
-		if err != nil {
-			return fmt.Errorf("%s: %w", e.path, err)
-		}
-		if e.size == 0 {
-			p.advance(p.weight)
-		}
-		if unlock {
-			p.completed++
+		return nil
+	}
+	for _, e := range items {
+		if e.locked {
+			p.startFile(e.size)
+			if err := unlockOne(e, p); err != nil {
+				return fmt.Errorf("%s: %w", e.path, err)
+			}
+			p.fileDone()
 		}
 	}
 	return nil
@@ -292,7 +301,7 @@ func publish(temp, final string) error {
 	return os.Remove(temp)
 }
 
-func lockOne(e entry, p *progress) error {
+func lockOne(e *entry, p *progress) error {
 	in, err := os.Open(e.path)
 	if err != nil {
 		return err
@@ -376,6 +385,7 @@ func lockOne(e entry, p *progress) error {
 	if err = os.Remove(e.path); err != nil {
 		return fmt.Errorf("locked copy at %s; original remains: %w", final, err)
 	}
+	e.path, e.locked = final, true
 	return nil
 }
 
